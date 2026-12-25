@@ -1,0 +1,6 @@
+.DS_Store
+# made by changer/start.sh on each Mac
+changer/pixel-wallpapers
+changer/pixel-wallpapers.new
+changer/changer.log
+changer/last-shown.plist

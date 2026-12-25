@@ -1,0 +1,218 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>moving-city</title><style>html,body{margin:0;height:100%;background:#000;overflow:hidden}canvas{display:block;width:100vw;height:100vh;object-fit:cover;image-rendering:pixelated}</style></head><body><canvas width="427" height="278"></canvas><script>
+// Colour-cycling pixel engine. A scene is painted ONCE as colour numbers; after that only
+// the palette changes. Time u runs 0..1 over one loop and every rate is a whole number of
+// cycles per loop, so each scene repeats without a seam.
+(() => {
+const W = 427, H = 278, LOOP = 24; // seconds
+const TAU = Math.PI * 2;
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const hex = h => Array.isArray(h) ? h : h.length < 7 ? hex('#' + [...h.slice(1)].map(c => c + c).join('')) : [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, t) => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+const hash = (x, y = 0) => { let n = Math.imul(x | 0, 374761393) + Math.imul(y | 0, 668265263); n = Math.imul(n ^ n >>> 13, 1274126177); return ((n ^ n >>> 16) >>> 0) / 4294967296; };
+const sm = t => t * t * (3 - 2 * t);
+const noise = (x, y = 0) => { const a = Math.floor(x), b = Math.floor(y), u = sm(x - a), v = sm(y - b);
+  return (hash(a, b) * (1 - u) + hash(a + 1, b) * u) * (1 - v) + (hash(a, b + 1) * (1 - u) + hash(a + 1, b + 1) * u) * v; };
+const fbm = (x, y = 0) => noise(x, y) * .55 + noise(x * 2.1 + 7, y * 2.1) * .3 + noise(x * 4.3, y * 4.3 + 5) * .15;
+const BAY = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+const bay = (x, y) => (BAY[(y & 3) * 4 + (x & 3)] + .5) / 16;
+// nearest jittered cell: [distance to edge, cell id, dx, dy]
+const cell = (x, y, j = .7) => { const X = Math.floor(x), Y = Math.floor(y); let a = 9, b = 9, id = 0, dx = 0, dy = 0; for (let v = Y - 1; v <= Y + 1; v++) for (let u = X - 1; u <= X + 1; u++) { const px = u + .5 + (mod(v, 2) ? .25 : -.25) + (hash(u, v + 700) - .5) * j, py = v + .5 + (hash(u + 700, v) - .5) * j, d = Math.hypot(x - px, y - py); if (d < a) { b = a; a = d; id = hash(u, v + 40); dx = x - px; dy = y - py; } else if (d < b) b = d; } return [b - a, id, dx, dy]; };
+const step = (a, b, v) => sm(clamp((v - a) / (b - a)));
+const mod = (a, n) => ((a % n) + n) % n;
+
+class Scene {
+  constructor() {
+    this.idx = new Uint32Array(W * H); this.pal = []; this.dyn = []; this.memo = new Map();
+    // every painted pixel also remembers which way its surface faces, so lights can agree with each other
+    this.nx = new Float32Array(W * H); this.ny = new Float32Array(W * H); this.nz = new Float32Array(W * H).fill(1); this.cn = [0, 0, 1]; this.em = new Set(); this.dark = new Float32Array(W * H); this.when = new Uint32Array(W * H); this.now = 0;
+    this.add([0, 0, 0]);
+  }
+  // ---- palette
+  add(c, f) { const i = this.pal.length; this.pal.push(f ? f(0) : hex(c)); if (f) this.dyn.push([i, f]); return i; }
+  ramp(cols, n = cols.length) { const c = cols.map(hex), r = [];
+    for (let i = 0; i < n; i++) { const p = n > 1 ? i / (n - 1) * (c.length - 1) : 0, k = Math.min(c.length - 2, p | 0); r.push(this.add(c.length > 1 ? mix(c[k], c[k + 1], p - k) : c[0])); } return r; }
+  // k = cycles per loop; colours travel from low phase to high phase
+  cyc(k, cols, n = cols.length) { const s = cols.map(hex), src = [];
+    for (let i = 0; i < n; i++) { const p = i / n * s.length, a = p | 0; src.push(mix(s[a], s[(a + 1) % s.length], p - a)); }
+    return src.map((_, i) => this.add(0, u => { const p = mod(i - u * k * n, n), a = p | 0; return mix(src[a], src[(a + 1) % n], p - a); })); }
+  // a colour that blends a -> b by fn(u) 0..1
+  blink(a, b, fn) { a = hex(a); b = hex(b); return this.add(0, u => mix(a, b, fn(u))); }
+  // derive a new palette entry from an existing one, once per key
+  der(i, key, fn, live) { const k = i + '|' + key; let r = this.memo.get(k); if (r !== undefined) return r; const lamp = this.em.has(i);
+    const isDyn = live || this.isDyn(i), pal = this.pal;
+    r = isDyn ? this.add(0, u => fn(pal[i], u)) : this.add(fn(pal[i], 0)); this.memo.set(k, r); if (lamp) this.em.add(r); return r; }
+  isDyn(i) { if (!this.dynSet) this.dynSet = new Set(); while ((this.seen || 0) < this.dyn.length) this.dynSet.add(this.dyn[this.seen = (this.seen || 0)][0]), this.seen++; return this.dynSet.has(i); }
+  // ---- pixels
+  get(x, y) { x |= 0; y |= 0; return x < 0 || y < 0 || x >= W || y >= H ? 0 : this.idx[y * W + x]; }
+  put(x, y, i) { x = Math.floor(x); y = Math.floor(y); if (x >= 0 && y >= 0 && x < W && y < H) { const k = y * W + x; this.idx[k] = i; this.when[k] = ++this.now; this.nx[k] = this.cn[0]; this.ny[k] = this.cn[1]; this.nz[k] = this.cn[2]; } }
+  re(x, y, i) { x = Math.floor(x); y = Math.floor(y); if (x >= 0 && y >= 0 && x < W && y < H) this.idx[y * W + x] = i; }
+  sh(x, y, r, v, d = 1) { x = Math.floor(x); y = Math.floor(y); this.put(x, y, r[clamp(Math.floor(v * (r.length - 1) + .5 + (bay(x, y) - .5) * d), 0, r.length - 1)]); }
+  fl(x, y, c, p) { this.put(x, y, c[mod(Math.floor(p), c.length)]); }
+  each(x0, y0, x1, y1, fn) { for (let y = Math.max(0, Math.floor(y0)); y < Math.min(H, y1); y++) for (let x = Math.max(0, Math.floor(x0)); x < Math.min(W, x1); x++) fn(x, y); }
+  rect(x, y, w, h, i) { this.each(x, y, x + w, y + h, typeof i === 'function' ? i : (a, b) => this.put(a, b, i)); }
+  ell(cx, cy, rx, ry, fn) { this.each(cx - rx - 1, cy - ry - 1, cx + rx + 2, cy + ry + 2, (x, y) => { const a = (x - cx) / rx, b = (y - cy) / ry, d = a * a + b * b; if (d <= 1) { this.cn = [a, b, Math.sqrt(1 - d)]; typeof fn === 'function' ? fn(x, y, a, b, Math.sqrt(d)) : this.put(x, y, fn); } }); this.cn = [0, 0, 1]; }
+  poly(pts, fn) { let y0 = 1e9, y1 = -1e9; for (const p of pts) { y0 = Math.min(y0, p[1]); y1 = Math.max(y1, p[1]); }
+    for (let y = Math.max(0, Math.floor(y0)); y <= Math.min(H - 1, y1); y++) { const xs = [], Y = y + .5;
+      for (let i = 0; i < pts.length; i++) { const a = pts[i], b = pts[(i + 1) % pts.length]; if ((a[1] <= Y) !== (b[1] <= Y)) xs.push(a[0] + (Y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])); }
+      xs.sort((a, b) => a - b);
+      for (let k = 0; k + 1 < xs.length; k += 2) for (let x = Math.round(xs[k]); x < Math.round(xs[k + 1]); x++) typeof fn === 'function' ? fn(x, y, (x - xs[k]) / Math.max(1, xs[k + 1] - xs[k])) : this.put(x, y, fn); } }
+  line(x0, y0, x1, y1, i, th = 1) { const n = Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0), 1));
+    for (let k = 0; k <= n; k++) { const x = x0 + (x1 - x0) * k / n, y = y0 + (y1 - y0) * k / n, c = typeof i === 'function' ? i(k / n) : i;
+      if (th <= 1) this.put(Math.round(x), Math.round(y), c); else for (let a = 0; a < th; a++) for (let b = 0; b < th; b++) this.put(Math.round(x - (th - 1) / 2 + a), Math.round(y - (th - 1) / 2 + b), c); } }
+  // hanging wire
+  sag(x0, y0, x1, y1, s, i) { let p; for (let k = 0; k <= 40; k++) { const t = k / 40, q = [x0 + (x1 - x0) * t, y0 + (y1 - y0) * t + s * 4 * t * (1 - t)]; if (p) this.line(p[0], p[1], q[0], q[1], i); p = q; } }
+  // sample a smooth curve through points [x,y,r?]
+  curve(pts, n = 200) { const out = [], m = pts.length - 1; for (let k = 0; k <= n; k++) { const f = k / n * m, i = Math.min(m - 1, f | 0), t = f - i, g = j => pts[clamp(j, 0, m)];
+    const a = g(i - 1), b = g(i), c = g(i + 1), d = g(i + 2); out.push(b.map((_, j) => .5 * (2 * b[j] + (c[j] - a[j]) * t + (2 * a[j] - 5 * b[j] + 4 * c[j] - d[j]) * t * t + (3 * b[j] - a[j] - 3 * c[j] + d[j]) * t * t * t))); } return out; }
+  // thick shaded tube: fn(x, y, across -1..1, along px)
+  tube(pts, fn, n = 260) { const c = this.curve(pts, n); let s = 0;
+    for (let k = 0; k < c.length; k++) { const [x, y, r] = c[k], q = c[Math.min(k + 1, c.length - 1)], p = c[Math.max(0, k - 1)], dx = q[0] - p[0], dy = q[1] - p[1], L = Math.hypot(dx, dy) || 1; if (k) s += Math.hypot(x - p[0], y - p[1]);
+      this.each(x - r, y - r, x + r + 1, y + r + 1, (a, b) => { const ex = a - x, ey = b - y; if (ex * ex + ey * ey <= r * r) { const al = (ex * dx + ey * dy) / L; if (al < 1.6) { const q = clamp((ex * dy - ey * dx) / L / r, -1, 1); this.cn = [dy / L * q, -dx / L * q, Math.sqrt(1 - q * q)]; fn(a, b, q, s + al, k / n); } } }); } this.cn = [0, 0, 1]; }
+  // text rows -> pixels
+  spr(x, y, rows, map, flip) { rows.forEach((r, j) => { for (let i = 0; i < r.length; i++) { const c = map[flip ? r[r.length - 1 - i] : r[i]]; if (c !== undefined) typeof c === 'function' ? c(x + i, y + j) : this.put(x + i, y + j, c); } }); }
+  text(x, y, s, i, sc = 1) { for (const ch of s.toUpperCase()) { const g = FONT[ch] || FONT[' ']; g.forEach((r, j) => { for (let k = 0; k < r.length; k++) if (r[k] === '#') this.rect(x + k * sc, y + j * sc, sc, sc, i); }); x += (g[0].length + 1) * sc; } return x; }
+  textW(s) { return [...s.toUpperCase()].reduce((n, c) => n + (FONT[c] || FONT[' '])[0].length + 1, -1); }
+  vtext(x, y, s, i, sc = 1) { for (const ch of s.toUpperCase()) { const g = FONT[ch] || FONT[' ']; this.text(x + Math.floor((3 - g[0].length) / 2) * sc, y, ch, i, sc); y += 6 * sc; } }
+  // ---- recolouring what is already painted
+  tint(x, y, col, a, key) { const i = this.get(x, y), c = hex(col), q = Math.round(a * 16) / 16; if (q <= 0) return; this.re(x, y, this.der(i, 't' + c + q, b => mix(b, c, q))); }
+  // light: dithered bands that brighten what they touch. fn(u) flickers it.
+  light(cx, cy, rx, ry, col, str, o = {}) { const c = hex(col), n = o.n || 6, fn = o.fn, id = 'L' + (this.lid = (this.lid || 0) + 1), pw = o.pow || 1.5, air = o.air ?? 26;
+    this.each(cx - rx, cy - ry, cx + rx + 1, cy + ry + 1, (x, y) => { const d = Math.hypot((x - cx) / rx, (y - cy) / ry); if (d >= 1) return; let v = Math.pow(1 - d, pw); if (o.mask) v *= +o.mask(x, y);
+      const l = Math.floor(v * n + bay(x, y)); if (l > 0) this.lit(x, y, id, c, l / n * str, fn, air); }); }
+  lit(x, y, id, c, a, fn, air = 26) { a = Math.round(a * 32) / 32; const i = this.get(x, y);
+    this.re(x, y, this.der(i, id + a, (b, u) => { const k = a * (fn ? fn(u) : 1), L = (b[0] * .3 + b[1] * .5 + b[2] * .2) / 255; return b.map((v, j) => { const q = c[j] / 255 * k; return Math.min(255, v + (255 - v) * q * (air / 60) + v * q * .4 * (1 - v / 300)); }); }, !!fn)); }
+  // wash a translucent moving pattern over existing pixels. phase in 0..1, k cycles/loop
+  wash(x, y, id, col, ph, k, a, shape, n = 24) { const i = this.get(x, y); if (!i) return; const q = Math.floor(mod(ph, 1) * n), c = hex(col); a = Math.round(a * 10) / 10; if (a <= 0) return;
+    this.re(x, y, this.der(i, id + q + '/' + a, (b, u) => mix(b, c, clamp(a * shape(mod(q / n - u * k, 1)))), true)); }
+  // a small thing travelling along a path, lighting each pixel as it passes
+  trail(pts, id, col, k, ph, a = 1, n = 48, per = 60, tail = .06, size = 1) { pts.forEach((p, s) => { for (let j = 0; j < size; j++) for (let i = 0; i < size; i++) this.wash(p[0] + i, p[1] + j, id, col, s / per + ph, k, a, d => { d = d > .5 ? d - 1 : d; return d <= 0 ? clamp(1 + d / tail) : clamp(1 - d / .02); }, n); }); }
+  snow(id, count, o = {}) { for (let i = 0; i < count; i++) { let x = hash(i, 71) * W, w = hash(i, 72) * TAU, big = hash(i, 73) > (o.big ?? .8), pts = []; const v = .8 + hash(i, 74) * .5;
+    for (let y = o.y0 || 0; y < (o.y1 || H); y += 1) { x += Math.sin(y / 17 + w) * .35 + (o.wind || .12); const X = mod(x, W); if (!o.mask || o.mask(X, y)) pts.push([X, y]); else pts.push([-9, -9]); }
+    this.trail(pts, id + (big ? 'b' : ''), o.col || '#f2f7ff', o.k || 6, hash(i, 75), big ? 1 : .7, 32, 64 * v | 0, .03, big ? 2 : 1); } }
+  rain(id, o = {}) { const sl = o.slant ?? .22, P = o.per || 64; const col = o.col || '#bfe0ee'; const lanes = o.gap || 3;
+    this.each(0, o.y0 || 0, W, o.y1 || H, (x, y) => { const c = Math.floor(x + y * sl), h = hash(c, 5); if (c % lanes || (o.mask && !o.mask(x, y))) return; this.wash(x, y, id, col, y / P / (.8 + h * .5) + h * 7, o.k || 26, (o.a || .5) * (.5 + hash(c, 9) * .5), d => d > .84 ? (d - .84) / .16 : 0, 32); }); }
+  stars(count, y1, ok, o = {}) { for (let i = 0; i < count; i++) { const x = hash(i, 31) * W | 0, y = Math.pow(hash(i, 32), o.pow || 1.3) * y1 | 0; if (ok && !ok(x, y)) continue; const m = hash(i, 33), c = o.cols ? o.cols[i % o.cols.length] : m > .7 ? '#ffe9c9' : '#dff0ff', a = .35 + m * .65;
+    const tw = d => .55 + .45 * Math.cos(d * TAU); this.wash(x, y, 'st' + c, c, hash(i, 34), 3 + (i % 3) * 2, a, tw, 8);
+    if (m > .955) for (const [a1, b1] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) this.wash(x + a1, y + b1, 'st' + c, c, hash(i, 34), 3 + (i % 3) * 2, .4, tw, 8); } }
+  // water that mirrors what is above row s
+  mirror(s, y1, o) { const col = hex(o.col), src = this.idx.slice(), n = o.n || 12, k = o.k || 6, hi = o.hi && hex(o.hi);
+    const S = typeof s === 'function' ? s : () => s; this.each(0, 0, W, y1, (x, y) => { const s = S(x); if (y < s || (o.mask && !o.mask(x, y))) return; const d = y - s, D = d / (y1 - s), wob = Math.round((noise(x / 26, y / 1.7 + 40) - .5) * (o.wob || 5) * (1 + D * 2));
+      const sx = clamp(x + wob, 0, W - 1), sy = clamp(Math.floor(s - 1 - d * (o.sq || 1)), 0, H - 1), i = src[sy * W + sx]; if (o.only && !o.only(sx, sy)) return;
+      const ph = Math.floor(mod(fbm(x / (30 + D * 40) + y * .02, (y + 30) / (1.5 + D * 4)) * 3.2 + Math.sqrt(d + 1) * .5, 1) * n), a = Math.round(clamp((o.a ?? .45) + D * (o.da ?? .25)) * 12) / 12;
+      this.re(x, y, this.der(i, 'm' + (o.id || '') + ph + '/' + a, (b, u) => { const w = Math.cos((ph / n - u * k) * TAU); let r = mix(b, col, clamp(a - w * (o.amp ?? .14))); if (hi && w > .72) r = mix(r, hi, (w - .72) / .28 * (o.ha ?? .3)); return r; }, true)); }); }
+  // ---- lighting: one pass over the finished paint
+  snap() { return this.now; } // everything painted after this moment can be picked out with since()
+  since(before) { const m = new Uint8Array(W * H); for (let i = 0; i < m.length; i++) m[i] = this.when[i] > before ? 1 : 0; return m; }
+  glow(...a) { for (const i of a.flat(9)) this.em.add(i); }
+  face(x0, y0, x1, y1, n, ok) { const L = Math.hypot(...n); this.each(x0, y0, x1, y1, (x, y) => { if (ok && !ok(x, y)) return; const k = y * W + x; this.nx[k] = n[0] / L; this.ny[k] = n[1] / L; this.nz[k] = n[2] / L; }); }
+  // round off a painted shape so its edges turn away from the viewer
+  form(m, R = 6, keep = .35) { const D = new Float32Array(W * H); for (let i = 0; i < D.length; i++) D[i] = m[i] ? 99 : 0; const rel = (i, j, c) => { if (D[j] + c < D[i]) D[i] = D[j] + c; };
+    for (let y = 1; y < H - 1; y++) for (let x = 1; x < W - 1; x++) { const i = y * W + x; if (D[i]) { rel(i, i - 1, 1); rel(i, i - W, 1); rel(i, i - W - 1, 1.4); rel(i, i - W + 1, 1.4); } }
+    for (let y = H - 2; y; y--) for (let x = W - 2; x; x--) { const i = y * W + x; if (D[i]) { rel(i, i + 1, 1); rel(i, i + W, 1); rel(i, i + W + 1, 1.4); rel(i, i + W - 1, 1.4); } }
+    const h = i => { const t = 1 - Math.min(D[i] || 0, R) / R; return Math.sqrt(1 - t * t) * R; };
+    this.each(1, 1, W - 1, H - 1, (x, y) => { const i = y * W + x; if (!m[i]) return; let gx = h(i - 1) - h(i + 1), gy = h(i - W) - h(i + W); const e = clamp(1 - D[i] / R), a = gx * .6 * (1 - keep) + this.nx[i] * keep * 1.4, b = gy * .6 * (1 - keep) + this.ny[i] * keep * 1.4, c = .35 + (1 - e) * .8, L = Math.hypot(a, b, c); this.nx[i] = a / L; this.ny[i] = b / L; this.nz[i] = c / L; }); return m; }
+  // a shape's shadow, thrown along the ground from its feet. Only the main light respects it
+  cast(m, foot, kx, ky, a = 1, ok, len = 200) { const F = typeof foot === 'function' ? foot : () => foot; this.each(0, 0, W, H, (x, y) => { const f = F(x), h = (y - f) / ky; if (h < 0 || h > len) return; const X = Math.round(x - h * kx), Y = Math.round(f - h), k = y * W + x; if (X < 0 || Y < 0 || X >= W || Y >= H || !m[Y * W + X] || m[k] || (ok && !ok(x, y))) return; this.dark[k] = Math.max(this.dark[k], a * (1 - h / len * .6)); }); }
+  relight(o) { const amb = o.amb, up = o.sky || amb, st = o.lights.filter(l => !l.fn), fl = o.lights.filter(l => l.fn), Q = o.q || .06, lift = o.lift ? hex(o.lift) : [0, 0, 0], ls = o.ls ?? .3, id = 'R' + (this.rid = (this.rid || 0) + 1), all = [...st, ...fl]; for (const l of all) l.C = hex(l.c).map(v => v / 255);
+    const amount = (l, x, y, k) => { const n = [this.nx[k], this.ny[k], this.nz[k]], w = l.wrap ?? .3; let v, a = 1; if (l.field) { v = l.field(x, y, k, n) * l.s; return l.key ? v * (1 - this.dark[k]) : v; } if (l.dir) { const D = l.dir, L = Math.hypot(...D); v = (n[0] * D[0] + n[1] * D[1] + n[2] * D[2]) / L; } else { const dx = l.x - x, dy = l.y - y, d = Math.hypot(dx / l.r, dy / (l.ry || l.r)); if (d >= 1) return 0; a = Math.pow(1 - d, l.pow || 1.4); const z = typeof l.z === 'function' ? l.z(x, y) : l.z ?? 24, L = Math.hypot(dx, dy, z); v = (n[0] * dx + n[1] * dy + n[2] * z) / L; }
+      v = clamp((v + w) / (1 + w)) * a * l.s; if (v <= 0) return 0; if (l.mask) v *= +l.mask(x, y); if (l.key) v *= 1 - this.dark[k]; if (v > .01 && l.occ && !l.occ[k]) { const dx = l.x - x, dy = l.y - y, L = Math.hypot(dx, dy); let h = 0; for (let t = 2; t < L - 2; t += 2) { const X = Math.round(x + dx / L * t), Y = Math.round(y + dy / L * t); if (X >= 0 && Y >= 0 && X < W && Y < H && l.occ[Y * W + X]) h++; } v *= 1 - Math.min(1, h / (l.soft || 5)) * (l.block ?? .85); } return v; };
+    this.each(0, 0, W, H, (x, y) => { const k = y * W + x, i = this.idx[k]; if (!i || this.em.has(i) || (o.skip && o.skip(x, y))) return; const h = (1 - this.ny[k]) / 2, f = (o.focus ? o.focus(x, y) : 1) * (1 - this.dark[k] * (o.shade || 0)), M = [0, 1, 2].map(j => (amb[j] + (up[j] - amb[j]) * h) * f), B = bay(x, y);
+      for (const l of st) { const v = amount(l, x, y, k); if (v) for (let j = 0; j < 3; j++) M[j] += l.C[j] * v; }
+      const q = M.map(v => Math.floor(v / Q + B) * Q), F = fl.map(l => Math.floor(amount(l, x, y, k) * 10 + B)); const hz = o.haze ? Math.floor(clamp(o.haze(x, y)) * 12 + B) / 12 : 0, hc = o.hazeC && hex(o.hazeC);
+      this.re(x, y, this.der(i, id + q.map(v => Math.round(v / Q)) + '/' + F + '/' + hz, (b, u) => { let m = q; if (fl.length) { m = [...q]; fl.forEach((l, n) => { if (F[n]) { const e = F[n] / 10 * l.fn(u); m[0] += l.C[0] * e; m[1] += l.C[1] * e; m[2] += l.C[2] * e; } }); }
+        let out = [b[0] * m[0], b[1] * m[1], b[2] * m[2]]; const Y = clamp((out[0] * .3 + out[1] * .55 + out[2] * .15) / 255), s = (1 - Y) * (1 - Y) * ls; out = out.map((v, j) => { v += lift[j] * s; return v > 175 ? 175 + 80 * (1 - Math.exp((175 - v) / 80)) : v; }); if (out[2] < 0) out[2] = 0; return hz ? mix(out, hc, hz) : out; }, F.some(v => v))); }); }
+  // a polygon as a mask, for light through windows and doors
+  area(...ps) { const m = new Uint8Array(W * H); for (const p of ps) this.poly(p, (x, y) => { m[y * W + x] = 1; }); return m; }
+  // light catching the edge of a shape that faces the source
+  rim(m, dx, dy, col, a, o = {}) { const c = hex(col), w = o.w || 1, id = 'E' + (this.lid = (this.lid || 0) + 1); this.each(0, 0, W, H, (x, y) => { const k = y * W + x; if (!m[k] || (o.ok && !o.ok(x, y)) || this.em.has(this.idx[k])) return; for (let t = 1; t <= w; t++) { const X = Math.round(x + dx * t), Y = Math.round(y + dy * t); if (X < 0 || Y < 0 || X >= W || Y >= H) return; if (!m[Y * W + X]) { let v = a * (1 - (t - 1) / w * .6); if (o.fade) v *= clamp(o.fade(x, y)); v = Math.floor(v * 10 + bay(x, y) * .9) / 10; if (v > 0) this.re(x, y, this.der(this.idx[k], id + v, (b, u) => { const q = v * (o.fn ? o.fn(u) : 1); return b.map((z, j) => z + (c[j] - z) * q * (.35 + .65 * c[j] / 255)); }, !!o.fn)); return; } } }); }
+  // ---- reusable shapes
+  sky(cols, n, y1, fn) { const r = this.ramp(cols, n); this.each(0, 0, W, H, (x, y) => this.sh(x, y, r, clamp(y / y1 + (fn ? fn(x, y) : 0)))); return r; }
+  cumulus(cx, by, w, h, r, seed, o = {}) { const balls = [], n = o.n || w / 3 | 0;
+    for (let i = 0; i < n; i++) { const t = (i + hash(i, seed + 2)) / n * 2 - 1, hump = .45 + .55 * noise(t * 2.4 + 9, seed), e = Math.pow(1 - t * t, .55) * hump, lift = Math.pow(hash(i, seed + 1), .7), R = h * (.13 + hash(i, seed) * .15) * (1.35 - lift * .55); balls.push([cx + t * w / 2, by - lift * h * .8 * e - R * .3, R]); }
+    const lx = o.lx ?? -.5, ly = o.ly ?? -.8;
+    this.each(cx - w / 2 - h, by - h * 1.4, cx + w / 2 + h, by + h * .3, (x, y) => { let W1 = 0, nx = 0, ny = 0, m = 9, top = 0; for (const [bx, b, R] of balls) { const dx = (x - bx) / R, dy = (y - b) / R, d = dx * dx + dy * dy; if (d < 1) { const k = Math.pow(1 - d, 1.5) * (1 + (b - by) / h * -.2 + (y > b ? .25 : 0)); W1 += k; nx += dx * k; ny += dy * k; m = Math.min(m, d); } }
+      if (!W1 || bay(x, y) < (y - by + h * .16) / (h * .4)) return; const q = (nx * lx + ny * ly) / W1; this.sh(x, y, r, clamp(.5 + q * .5 + (by - y) / h * .36 - .1 + (m > .72 ? q * .16 : 0) + (noise(x / 5, y / 4) - .5) * .1, .26), .8); }); }
+  pine(x, y, h, r, o = {}) { for (let j = 0; j < h; j++) { const L = 7 + h / 18 | 0, w = (j % L) / L * h * .075 + j * (o.w || .2) + .5; for (let i = Math.ceil(-w); i <= w; i++) { if (hash(x + i, y + j) < .1 && Math.abs(i) > w - 2) continue; const e = i / (w + .1); let v = .35 + e * (o.lx ?? .35) - (j % L) / L * .25 + .12; this.sh(x + i, y - h + j, r, clamp(v), .7); if (o.snow && (j % L) < 2.2 - Math.abs(e) && hash(x + i, j) > .25) this.sh(x + i, y - h + j, o.snow, clamp(.6 + e * (o.lx ?? .35))); } } if (o.trunk) this.rect(x - 1, y, 2, 4, o.trunk); }
+  palm(x, y, h, lean, r, sz = 16) { let tx = x, ty = y; for (let j = 0; j <= h; j++) { const t = j / h; tx = x + lean * t * t; ty = y - j; this.put(tx, ty, r[j % 4 ? 0 : 1]); if (h > 28) this.put(tx + 1, ty, r[1]); if (h > 60 && t < .6) this.put(tx - 1, ty, r[0]); }
+    for (let f = 0; f < 9; f++) { const a = -Math.PI + f / 8 * Math.PI + (hash(f, x) - .5) * .25, L = sz * (.8 + hash(f, x + 1) * .35); for (let k = 0; k < L; k++) { const t = k / L, px = tx + Math.cos(a) * k, py = ty + Math.sin(a) * k * .75 + t * t * L * .75, dr = Math.sin(t * Math.PI) * sz * .22; for (let d = 0; d <= dr; d++) if ((k + d) % 3 || d < 2) this.put(px, py + d, r[d < 1 ? 1 : 0]); } } }
+  // ---- output
+  frame(u, out) { const p = this.pal; for (const [i, f] of this.dyn) p[i] = f(u); const id = this.idx; for (let i = 0, j = 0; i < id.length; i++, j += 4) { const c = p[id[i]]; out[j] = c[0]; out[j + 1] = c[1]; out[j + 2] = c[2]; out[j + 3] = 255; } return out; }
+}
+const FONT = {};
+('A.#.,#.#,###,#.#,#.#|B##.,#.#,##.,#.#,##.|C.##,#..,#..,#..,.##|D##.,#.#,#.#,#.#,##.|E###,#..,##.,#..,###|F###,#..,##.,#..,#..|G.##,#..,#.#,#.#,.##|H#.#,#.#,###,#.#,#.#|I#,#,#,#,#|J..#,..#,..#,#.#,.#.|K#.#,#.#,##.,#.#,#.#|L#..,#..,#..,#..,###|M#...#,##.##,#.#.#,#...#,#...#|N#..#,##.#,#.##,#..#,#..#|O.#.,#.#,#.#,#.#,.#.|P##.,#.#,##.,#..,#..|Q.#.,#.#,#.#,.#.,..#|R##.,#.#,##.,#.#,#.#|S.##,#..,.#.,..#,##.|T###,.#.,.#.,.#.,.#.|U#.#,#.#,#.#,#.#,###|V#.#,#.#,#.#,#.#,.#.|W#...#,#...#,#.#.#,##.##,#...#|X#.#,#.#,.#.,#.#,#.#|Y#.#,#.#,.#.,.#.,.#.|Z###,..#,.#.,#..,###|0###,#.#,#.#,#.#,###|1.#,##,.#,.#,.#|2##.,..#,.#.,#..,###|3##.,..#,.#.,..#,##.|4#.#,#.#,###,..#,..#|5###,#..,##.,..#,##.|6.##,#..,##.,#.#,.#.|7###,..#,.#.,.#.,.#.|8###,#.#,###,#.#,###|9###,#.#,###,..#,##.|:.,#,.,#,.|..,.,.,.,#|!#,#,#,.,#|\'#,#,.,.,.|-...,...,##.,...,...| ..,..,..,..,..|/..#,..#,.#.,#..,#..|&.#.,#.#,.#.,#.#,.##|>#..,.#.,..#,.#.,#..').split('|').forEach(s => { FONT[s[0]] = s.slice(1).split(',').map(r => r); });
+const scenes = [];
+globalThis.PX = { W, H, LOOP, TAU, Scene, scenes, clamp, hex, mix, hash, noise, fbm, bay, step, mod, sm, cell,
+  scene(meta, paint) { scenes.push({ ...meta, build() { const g = new Scene(); paint(g); return g; } }); } };
+})();
+
+PX.scene({ id: 'moving-city', title: 'The city that moved', genre: 'Deep-sea adventure',
+  story: 'Every map says the city sank here, three hundred years ago. Nobody had thought to ask whether it was still travelling.',
+  look: 'The lamps still burning in the towers, the size of the eye, the diver who just worked it out.' }, g => {
+  const { W, H, TAU, clamp, hash, noise, fbm, bay, mod } = PX;
+  g.sky(['#c5f2d6', '#7fd6c8', '#3fa8b4', '#1f7496', '#164f7c', '#0f3260', '#0a1c42', '#070f2a'], 26, 250, (x, y) => Math.abs(x - 170) / 900 + (fbm(x / 60, y / 30) - .5) * .08);
+  // surface seen from below
+  const sf = g.cyc(5, ['#ffffff', '#e4fbe6', '#b0ecd6', '#7fd6c8', '#5fc0c0', '#7fd6c8', '#b0ecd6', '#f4fff2'], 24); g.each(0, 0, W, 26, (x, y) => { const v = fbm(x / 16 + y / 5, y / 3.2) + (14 - y) / 34; if (v > .56 + bay(x, y) * .12) g.fl(x, y, sf, x * .2 + fbm(x / 12, y / 3) * 20 + y); });
+  // far ridges and the city's empty footprint
+  const rg = (cols, f, r = g.ramp(cols, 5)) => g.each(0, 120, W, H, (x, y) => { const t = f(x); if (y > t) g.sh(x, y, r, .8 - (y - t) / 50 + (noise(x / 5, y / 5) - .5) * .4); });
+  rg(['#0e3560', '#1a5580'], x => 214 - noise(x / 30, 2) * 34); rg(['#0a2247', '#123c66'], x => 240 - noise(x / 24, 5) * 26);
+  const beast0 = g.snap();
+  // ---- the turtle: rear flipper, tail, body
+  const sk = g.ramp(['#0a1c30', '#143c4a', '#25695f', '#4f9a74', '#9ecb84', '#e4eeb0'], 16), dk = g.add('#050a18');
+  const skin = (x, y, v, sc = 7) => { const [e, id, dx, dy] = PX.cell(x / sc + noise(x / 30, y / 30) * 1.2, y / (sc * .82), .75); g.sh(x, y, sk, v + (e < .13 ? -.2 : .02) - (dx + dy) * .16 + (id - .5) * .12 + (noise(x / 14, y / 14) - .5) * .12, .8); };
+  g.poly([[352, 196], [427, 206], [440, 262], [420, 270], [388, 240], [346, 214]], (x, y) => skin(x, y, .34 - (y - 200) / 260)); g.ell(286, 178, 168, 42, (x, y, a, b) => { if (y > 160) skin(x, y, .5 - b * .34 - a * .06, 11); });
+  // neck and head
+  g.tube([[196, 170, 34], [160, 164, 31], [128, 162, 28]], (x, y, a) => skin(x, y, .5 + a * .42, 8), 160);
+  const hx = 96, hy = 156; const head = [[62, 150], [66, 138], [78, 127], [98, 121], [120, 124], [138, 134], [144, 152], [138, 172], [120, 184], [96, 187], [78, 183], [70, 175], [60, 170], [54, 160]]; const hc = g.curve([...head, head[0]], 90).map(p => [p[0], p[1]]); g.poly(hc, (x, y) => { const b = (y - hy) / 34, a = (x - hx) / 46; skin(x, y, .58 - b * .42 - a * .06 + (y < 130 ? .16 : 0), 8); });
+  const beak = g.ramp(['#33443a', '#8a8a5c', '#e2d69a'], 7); g.poly(g.curve([[54, 160], [57, 150], [66, 141], [76, 146], [72, 160], [66, 170], [59, 170], [54, 160]], 40).map(p => [p[0], p[1]]), (x, y) => g.sh(x, y, beak, .8 - (y - 142) / 40 + (noise(x / 3, y / 3) - .5) * .2)); g.curve([[56, 166], [74, 168], [94, 174], [112, 171]], 60).forEach(p => { g.put(p[0], p[1], dk); g.put(p[0], p[1] + 1, sk[2]); }); g.rect(62, 151, 2, 2, dk);
+  // the eye
+  const ex = 96, ey = 149, ir = g.ramp(['#4a2410', '#b0601c', '#ffb838', '#fff0a0'], 9); g.ell(ex, ey, 16, 13, (x, y, a, b, d) => g.sh(x, y, sk, d > .86 ? .14 : .3 - b * .2)); g.ell(ex, ey + .5, 12.5, 10, (x, y, a, b, d) => { const an = Math.atan2(b, a); g.sh(x, y, ir, .95 - d * .55 + (noise(an * 5 + 9, d * 3) - .5) * .5, .5); }); g.ell(ex - 2, ey + 1, 4.6, 7, dk); g.ell(ex - 5, ey - 3, 2.4, 2, g.add('#ffffff')); g.put(ex + 2, ey + 5, ir[8]); g.curve([[ex - 17, ey - 1], [ex - 8, ey - 12], [ex + 6, ey - 13], [ex + 18, ey - 3]], 50).forEach(p => g.rect(p[0], p[1] - 2, 2, 4, sk[4])); g.curve([[ex - 17, ey - 4], [ex - 8, ey - 15], [ex + 6, ey - 16], [ex + 18, ey - 6]], 50).forEach(p => g.rect(p[0], p[1] - 1, 2, 2, sk[12]));
+  // ---- shell
+  const sl = g.ramp(['#0c1a2c', '#23364a', '#4a5a52', '#87865a', '#cbb873', '#f3e8a8'], 16), CX = 300, CY = 178, RX = 152, RY = 84, rim = x => CY - 6 + Math.pow((x - CX) / RX, 2) * -10; const stops = [];
+  g.each(CX - RX - 4, 70, W, 196, (x, y) => { const a = (x - CX) / RX, b = (y - CY) / RY; if (a * a + b * b > 1 || y > 186 + Math.sin(x / 9) * 2 - Math.abs(a) * 8) return; const z = Math.sqrt(Math.max(0, 1 - a * a - b * b)), u = Math.atan2(a, z + .5) * 3.7 + 20, v = (1 + b) * 3 + 10.2, [e2, c] = PX.cell(u, v, .12), e = e2 * .55; if (y > 178 - Math.abs(a) * 7) return g.sh(x, y, sl, .5 - (y - 176) / 26 + (Math.abs(Math.sin(x / 9)) < .16 ? -.25 : 0)); g.sh(x, y, sl, .66 + b * .1 - a * .16 - (e < .055 ? .36 : 0) + (e > .055 && e < .11 ? .12 : 0) - (1 - z) * .25 + (c - .5) * .16 + (Math.floor(e * 18) % 2 ? .035 : 0) + (noise(x / 5, y / 5) - .5) * .16, .8); });
+  const ms = g.ramp(['#164a44', '#2f8a5c', '#8fce62'], 6); g.each(CX - RX, 84, W, 190, (x, y) => { const a = (x - CX) / RX, b = (y - CY) / RY; if (a * a + b * b < .985 && fbm(x / 15 + 8, y / 11) > .6 + clamp((y - 110) / 160) * .1) g.sh(x, y, ms, .8 - (y - 90) / 130 + (hash(x, y) - .5) * .4); });
+  // ---- the city, terrace above terrace
+  const mb = g.ramp(['#1c3a4c', '#43706e', '#86ac8c', '#cfdca6', '#fbf6cc'], 13), rfx = g.ramp(['#4a2a34', '#a04e3c', '#e8905a', '#ffcf90'], 8), cu = g.ramp(['#14504e', '#2f9a84', '#8ee0b0'], 7), lampF = i => u => .82 + .18 * Math.sin(TAU * (3 + i % 4) * u + i), lamp = [0, 1, 2, 3].map(i => g.blink('#e8993c', '#fff0a8', lampF(i))), sTop = x => CY - RY * Math.sqrt(Math.max(0, 1 - Math.pow((x - CX) / RX, 2)));
+  const block = (x, b, w, h, v = .62) => { g.rect(x, b - h, w, h, (a, y) => g.sh(a, y, mb, v + .16 - (a - x) / w * .42 - (y % 5 === 0 ? .08 : 0) - ((a + (Math.floor(y / 5) % 2) * 4) % 8 === 0 ? .05 : 0) - (noise(a / 4, y / 5) > .72 ? .2 : 0), .5)); g.rect(x - 1, b - h, w + 2, 2, (a, y) => g.sh(a, y, mb, y === b - h ? 1 : .55)); }, lit = (x, y, w = 2, h = 3) => g.rect(x, y, w, h, lamp[(x * 7 + y * 3) & 3]), gable = (x, b, w, h) => g.poly([[x - 2, b], [x + w / 2, b - h], [x + w + 2, b]], (a, y, t) => g.sh(a, y, rfx, .9 - t * .6 - (y % 3 === 0 ? .1 : 0)));
+  const temple = (x, b, w, h, n) => { block(x - 2, b, w + 4, 3); g.rect(x, b - h, w, h - 3, mb[1]); for (let i = 0; i < n; i++) { const X = x + i * (w - 3) / (n - 1) | 0, bh = hash(i, x) > .82 ? h * .5 | 0 : h; g.rect(X, b - bh, 3, bh - 3, (a, y) => g.sh(a, y, mb, a === X ? 1 : a === X + 1 ? .75 : .35, .3)); } g.rect(x - 2, b - h - 3, w + 4, 3, (a, y) => g.sh(a, y, mb, .95 - (a - x) / w * .4)); g.poly([[x - 3, b - h - 3], [x + w / 2, b - h - 3 - w * .24], [x + w + 3, b - h - 3]], (a, y, t) => g.sh(a, y, mb, .9 - t * .45)); };
+  const dome = (x, b, w, h) => { block(x, b, w, h); g.ell(x + w / 2, b - h, w / 2 + 1, w * .55, (a, y, u, v) => { if (y < b - h) g.sh(a, y, cu, .85 - u * .38 + v * .2 - (Math.abs(mod(u * 2.5, 1) - .5) < .08 ? .2 : 0)); }); g.line(x + w / 2, b - h - w * .55 - 5, x + w / 2, b - h - w * .55, rfx[6]); }, tower = (x, b, w, h, o = 0) => { block(x, b, w, h, .66); for (let y = b - h + 6; y < b - 6; y += 9) { lit(x + (w >> 1) - 1 + (y % 2), y, 2, 4); } if (o === 1) g.poly([[x - 2, b - h], [x + w / 2, b - h - w * 1.7], [x + w + 2, b - h]], (a, y, t) => g.sh(a, y, rfx, .92 - t * .6)); else for (let i = 0; i < w + 2; i += 3) g.rect(x - 1 + i, b - h - 3, 2, 3, mb[9 - i / 2 | 0]); };
+  const B = [[238, 1], [262, 2], [286, 3], [310, 4], [334, 5], [358, 6]]; const yb = x => sTop(x) + 9;
+  tower(300, yb(300) - 6, 12, 74, 1); dome(270, yb(272) - 3, 24, 36); lit(276, yb(272) - 24); lit(286, yb(272) - 24); lit(281, yb(272) - 14, 3, 6); tower(322, yb(322) - 3, 11, 50, 0); tower(252, yb(254), 9, 40, 1); temple(332, yb(340) + 2, 34, 22, 7); lit(346, yb(340) - 10, 4, 8);
+  block(218, yb(224) + 5, 18, 17); gable(218, yb(224) - 12, 18, 9); lit(222, yb(224) - 7); lit(229, yb(224) - 7); block(238, yb(240) + 6, 14, 24); gable(238, yb(240) - 18, 14, 9); lit(244, yb(240) - 12); lit(241, yb(240) - 3); block(290, yb(296) + 7, 22, 20); gable(290, yb(296) - 13, 22, 10); lit(295, yb(296) - 7); lit(304, yb(296) - 7); lit(299, yb(296) + 1, 3, 5); block(366, yb(372) + 5, 17, 19); gable(366, yb(372) - 14, 17, 9); lit(371, yb(372) - 8); lit(377, yb(372) - 8); temple(192, yb(204) + 8, 24, 14, 5); tower(388, yb(392) + 4, 9, 30, 0); block(402, yb(406) + 6, 14, 15); lit(406, yb(406) - 4); block(262, yb(266) + 10, 20, 15); gable(262, yb(266) - 5, 20, 8); lit(267, yb(266)); lit(275, yb(266));
+  // broken aqueduct running down the shell
+  for (let i = 0; i < 4; i++) { const x = 172 + i * 11, y = yb(180 + i * 9) + 10 - i * 1; g.rect(x, y - 16, 3, 20, (a, b) => g.sh(a, b, mb, .75 - (a - x) * .15)); if (i < 3) g.rect(x, y - 19, 12, 4, (a, b) => g.sh(a, b, mb, b === y - 19 ? .95 : .6)); }
+  // streets of lamps, trees of coral
+  for (let i = 0; i < 26; i++) { const x = 190 + i * 8.4 | 0, y = yb(x) + 12 + noise(x / 9, 3) * 12 | 0; if (i % 2) g.rect(x, y, 1, 2, lamp[i & 3]); } const co = [['#6a1f42', '#e0567a', '#ffb0b0'], ['#7a4420', '#f09a48', '#ffe0a0'], ['#3a2a6a', '#8f78d8', '#dcc8ff']].map(c => g.ramp(c, 5)); const coral = (x, y, h, r, s) => { for (let b = 0; b < 5; b++) { let X = x, Y = y, a = -1.57 + (b - 2) * .34; for (let k = 0; k < h * (.7 + hash(b, s) * .5); k++) { X += Math.cos(a) * .9; Y += Math.sin(a) * .9; a += (hash(k, s + b) - .5) * .5; g.rect(X, Y, 2, 2, r[clamp(1 + k / h * 3 | 0, 0, 4)]); } } }; [[184, 0], [212, 1], [246, 2], [316, 0], [352, 1], [382, 2], [412, 0], [286, 1]].forEach(([x, c], i) => coral(x, yb(x) + 14 + hash(i, 5) * 10, 8 + hash(i, 6) * 7, co[c], i));
+  // ---- front flipper sweeps toward us
+  const fl = g.curve([[176, 184, 22], [168, 208, 22], [148, 234, 19], [122, 256, 14], [92, 274, 8], [66, 284, 3]], 240); g.tube([[176, 184, 22], [168, 208, 22], [148, 234, 19], [122, 256, 14], [92, 274, 8], [66, 284, 3]], (x, y, a) => skin(x, y, .56 + a * .42, 9), 260);
+  for (let i = 0; i < 26; i++) { const x = 130 + hash(i, 171) * 50, y = 150 + hash(i, 172) * 80; g.ell(x, y, 1.6, 1.4, (a, b, u) => g.sh(a, b, beak, .7 - u * .3)); }
+  const beast = g.since(beast0), man0 = g.snap();
+  // ---- the diver, holding still
+  const dx = 27, dy = 118, br = g.ramp(['#4a2414', '#b0662a', '#f2b550', '#fff0b0'], 8), su = g.ramp(['#2a2430', '#7a5a48', '#c89a6c', '#f0d2a0'], 7), lb = p => g.tube(p, (x, y, a) => g.sh(x, y, su, .55 - a * .4), 40);
+  lb([[dx - 3, dy + 8, 3.4], [dx - 8, dy + 17, 3], [dx - 14, dy + 24, 2.8]]); lb([[dx + 2, dy + 9, 3.4], [dx - 1, dy + 19, 3], [dx - 6, dy + 28, 2.8]]); g.rect(dx - 19, dy + 23, 6, 4, br[2]); g.rect(dx - 10, dy + 28, 6, 4, br[3]); g.poly([[dx - 6, dy - 5], [dx + 6, dy - 5], [dx + 5, dy + 10], [dx - 6, dy + 10]], (x, y, t) => g.sh(x, y, su, .8 - t * .4)); g.rect(dx - 11, dy - 5, 5, 13, (x, y) => g.sh(x, y, br, .7 - (x - dx + 11) / 9)); g.ell(dx + 1, dy - 11, 8, 8, (x, y, a, b) => g.sh(x, y, br, .68 - a * .25 - b * .38)); g.ell(dx + 5, dy - 11, 3.6, 4, (x, y, a, b, d) => g.put(x, y, d > .75 ? br[6] : g.gI || (g.gI = g.add('#8fe8e0')))); g.rect(dx - 5, dy - 4, 12, 2, br[5]);
+  lb([[dx + 5, dy - 1, 2.8], [dx + 11, dy + 2, 2.6], [dx + 17, dy + 1, 2.4]]); g.rect(dx + 17, dy - 2, 5, 6, br[4]); g.rect(dx + 21, dy - 1, 2, 4, g.add('#fffbe0')); lb([[dx - 4, dy - 1, 2.8], [dx - 1, dy + 6, 2.6], [dx + 6, dy + 8, 2.4]]);
+  // ---- light: daylight sinks from above and fades with depth; the diver's lamp and the city's windows are small and warm
+  { const man = g.since(man0), LX = dx + 23, LY = dy + 1, A = Math.atan2(ey - LY, ex - LX), deep = (x, y) => Math.exp(-Math.max(0, y - 30) / 118), cone = (x, y) => { const a = Math.abs(Math.atan2(y - LY, x - LX) - A); return a > .42 ? 0 : Math.pow(1 - a / .42, .6); }; g.glow(lamp); g.form(beast, 10, .7); g.form(man, 4, .7);
+    const day = { dir: [.38, -.88, .28], c: '#f6ffdc', s: 1.8, wrap: .05, mask: deep }, town = { x: 300, y: 84, r: 120, ry: 62, c: '#ffbe62', s: .5, z: 20, pow: 1.2, fn: lampF(1) };
+    g.relight({ amb: [.3, .47, .66], sky: [.46, .74, .84], lift: '#0a2c58', ls: .34, hazeC: '#1a628a', haze: (x, y) => clamp((x - 290) / 460) + clamp((y - 176) / 260) * clamp((x - 150) / 160), skip: (x, y) => !beast[y * W + x], lights: [day, town, { x: LX, y: LY, r: 190, c: '#ffdf98', s: 3.2, z: 34, pow: 1.2, mask: cone }] });
+    g.relight({ amb: [.42, .6, .76], sky: [.6, .86, .92], lift: '#0a2c58', ls: .24, skip: (x, y) => !man[y * W + x], lights: [{ ...day, s: 1.2 }, { x: LX + 4, y: LY, r: 30, c: '#ffe6a8', s: .9, z: 8 }] }); g.rim(man, .4, -.9, '#e6fff0', .5); g.rim(beast, .3, -.95, '#e2ffe0', .4, { w: 1, fade: (x, y) => 1.4 - y / 150 }); }
+  // lamp beam finds the eye
+  const lx = dx + 23, ly = dy + 1, an = Math.atan2(ey - ly, ex - lx); g.each(lx, 60, 210, 230, (x, y) => { const d = Math.hypot(x - lx, y - ly), a = Math.abs(Math.atan2(y - ly, x - lx) - an); if (a > .3 || d < 1) return; const v = Math.pow(1 - a / .3, .7) * clamp(1.15 - d / 120), l = Math.floor(v * 6 + bay(x, y)); if (l > 0) g.lit(x, y, 'dl', [255, 230, 160], l / 6 * .62, u => .93 + .07 * Math.sin(TAU * 6 * u), 60); });
+  // ---- shafts of daylight
+  g.each(0, 0, W, 240, (x, y) => { const t = x + y * .34, b = fbm(t / 15, 20), v = clamp((b - .47) * 3) * Math.pow(clamp(1 - y / 236), 1.1), l = Math.floor(v * 6 + bay(x, y)), q = Math.floor(t / 26) & 3; if (l > 0) g.lit(x, y, 'sh' + q, [214, 255, 224], l / 6 * .5, u => .72 + .28 * Math.sin(TAU * (1 + q % 3) * u + q * 1.7), 34); });
+  // caustics creep over head and shell
+  g.each(50, 76, W, 178, (x, y) => { const v = Math.abs(noise(x / 9 + noise(x / 7, y / 7) * 1.4, y / 6) - .5); if (v < .045 && g.get(x, y) && y > sTop(clamp(x, 150, 426)) - (x < 170 ? 40 : 0) && (x > 152 || y > 122)) g.wash(x, y, 'ca', '#eafff0', noise(x / 26, y / 20) * 3, 5, .34 * (1 - (y - 76) / 130), q => .5 + .5 * Math.cos(q * TAU), 12); });
+  // fish: schools that stream past
+  const school = (id, n, col, path, k, spread, sz) => { for (let i = 0; i < n; i++) { const ox = (hash(i, id.length + 200) - .5) * spread, oy = (hash(i, id.length + 230) - .5) * spread * .6; g.trail(path.map(([x, y]) => [x + ox, y + oy]), id, col, k, hash(i, 260) * .5, 1, 80, path.length * 1.15 | 0, .02, sz); } };
+  const p1 = []; for (let i = 0; i < 260; i++) p1.push([W - i * 1.6, 44 + Math.sin(i / 30) * 14 + i * .06]); school('fa', 34, '#cfe6b8', p1, 2, 44, 2); const p2 = []; for (let i = 0; i < 230; i++) p2.push([i * 1.9 - 4, 232 - Math.sin(i / 34) * 16]); school('fb1', 26, '#7fe0d8', p2, 2, 36, 2);
+  // bubbles from the helmet and the seabed
+  for (let i = 0; i < 34; i++) { const pts = []; let x = i < 16 ? dx - 2 + hash(i, 3) * 8 : hash(i, 3) * W, y = i < 16 ? dy - 18 : H; for (; y > 4; y--) { x += Math.sin(y / 7 + i) * .4; pts.push([x, y]); } g.trail(pts, 'bb', '#e8fffa', 5, hash(i, 4), i < 16 ? 1 : .6, 60, i < 16 ? 110 : 280, .02, 1 + (i % 3 === 0)); }
+  // kelp in the foreground
+  const kp = g.cyc(3, ['#061a2a', '#0a2a34', '#10403e', '#1c5a48', '#10403e', '#0a2a34'], 18); for (const [x, h, s] of [[238, 40, 1], [250, 58, 2], [262, 34, 3], [352, 52, 4], [366, 78, 5], [380, 58, 6], [396, 90, 7], [410, 66, 8], [424, 98, 9], [8, 34, 10], [20, 24, 11]]) for (let k = 0; k < h; k++) { const X = x + Math.sin(k / 13 + s) * 5 * k / h, w = 2 + Math.sin(k / 4 + s) * 1.4; g.rect(X - w / 2, H - k, w + 1, 1, (a, b) => g.fl(a, b, kp, k * .4 + s * 3)); if (k % 7 < 3) g.rect(X + (k % 14 < 7 ? w : -w - 5), H - k - 2, 6, 2, (a, b) => g.fl(a, b, kp, k * .4 + s * 3 + 3)); }
+  g.each(0, 240, W, H, (x, y) => { const t = 270 - noise(x / 15, 41) * 9; if (y > t) g.sh(x, y, sk, .1 - (y - t) / 60 + (y - t < 2 ? .1 : 0)); });
+  // plankton
+  for (let i = 0; i < 120; i++) g.wash(hash(i, 301) * W, 30 + hash(i, 302) * 240, 'pk', '#c8fff0', hash(i, 303), 3, .3 + hash(i, 304) * .5, q => .5 + .5 * Math.cos(q * TAU), 10);
+});
+
+{ const { W, H, LOOP } = PX, c = document.querySelector('canvas').getContext('2d'), im = c.createImageData(W, H), g = PX.scenes[0].build(); let last = -99;
+const tick = n => { if (n - last > 40) { last = n; g.frame(n / 1000 / LOOP % 1, im.data); c.putImageData(im, 0, 0); } requestAnimationFrame(tick); }; requestAnimationFrame(tick); }
+</script></body></html>
