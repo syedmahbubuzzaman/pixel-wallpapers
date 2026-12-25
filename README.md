@@ -65,3 +65,7 @@ Needs Node.js; there is nothing to install.
     node build.mjs
     node render.mjs wallpapers 6 --crop=2560x1664
     node render.mjs wallpapers/wide 6 --crop=2560x1440 --wide=1
+
+## Licence
+
+MIT, for both the code and the pictures. See [LICENSE](LICENSE).
